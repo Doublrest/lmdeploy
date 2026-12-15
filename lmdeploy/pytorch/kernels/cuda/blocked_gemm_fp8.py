@@ -288,38 +288,41 @@ def _gemm_fp8_tma_kernel(
 
     offs_am = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
 
-    offs_bsn = pid_n * BLOCK_N // group_bn
     as_ptrs = a_scale_ptr + offs_am * stride_asm
-    bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
+    if BLOCK_N <= group_bn and group_bn % BLOCK_N == 0:
+        offs_bsn = pid_n * BLOCK_N // group_bn
+        bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
+    else:
+        offs_bn_scale = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        bs_mask = offs_bn_scale < N
+        bs_ptrs = b_scale_ptr + (offs_bn_scale // group_bn) * stride_bsn
 
-    acc_scale = tl.load(as_ptrs) * tl.load(bs_ptrs)
-    acc_ratio = 1 / acc_scale
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     off_m = pid_m * BLOCK_M
     off_n = pid_n * BLOCK_N
     off_k = 0
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         # load scales
-        k_start = (k + 1) * BLOCK_K
+        k_start = k * BLOCK_K
         offs_ksa = k_start // group_ak
         offs_ksb = k_start // group_bk
-        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=k_start < K, other=1.0)
-        b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
+        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask)
+        if BLOCK_N <= group_bn and group_bn % BLOCK_N == 0:
+            b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk)
+            scale = a_scale[:, None] * b_scale
+        else:
+            b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=bs_mask, other=0.0)
+            scale = a_scale[:, None] * b_scale[None, :]
 
         # load ab
         a = desc_a.load([off_m, off_k])
         b = desc_b.load([off_n, off_k]).T
 
         # mma
-        accumulator = tl.dot(a, b, acc=accumulator * acc_ratio[:, None])
-
-        # update scales and ratio
-        new_acc_scale = a_scale * b_scale
-        acc_ratio = acc_scale / new_acc_scale
-        acc_scale = new_acc_scale
+        accumulator += tl.dot(a, b) * scale
 
         off_k += BLOCK_K
-    c = accumulator * (acc_ratio * acc_scale)[:, None]
+    c = accumulator.to(C.dtype.element_ty)
 
     offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -384,36 +387,39 @@ def _gemm_fp8_kernel(
     a_ptrs = A + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
     b_ptrs = B + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
-    offs_bsn = pid_n * BLOCK_N // group_bn
     as_ptrs = a_scale_ptr + offs_am * stride_asm
-    bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
+    if BLOCK_N <= group_bn and group_bn % BLOCK_N == 0:
+        offs_bsn = pid_n * BLOCK_N // group_bn
+        bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
+    else:
+        offs_bn_scale = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        bs_mask = offs_bn_scale < N
+        bs_ptrs = b_scale_ptr + (offs_bn_scale // group_bn) * stride_bsn
 
-    acc_scale = tl.load(as_ptrs) * tl.load(bs_ptrs)
-    acc_ratio = 1 / acc_scale
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         # load scales
-        k_start = (k + 1) * BLOCK_K
+        k_start = k * BLOCK_K
         offs_ksa = k_start // group_ak
         offs_ksb = k_start // group_bk
-        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=k_start < K, other=1.0)
-        b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
+        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask)
+        if BLOCK_N <= group_bn and group_bn % BLOCK_N == 0:
+            b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk)
+            scale = a_scale[:, None] * b_scale
+        else:
+            b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=bs_mask, other=0.0)
+            scale = a_scale[:, None] * b_scale[None, :]
 
         # load ab
         a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_K, other=0.0)
         b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_K, other=0.0)
 
         # mma
-        accumulator = tl.dot(a, b, acc=accumulator * acc_ratio[:, None])
-
-        # update scales and ratio
-        new_acc_scale = a_scale * b_scale
-        acc_ratio = acc_scale / new_acc_scale
-        acc_scale = new_acc_scale
+        accumulator += tl.dot(a, b) * scale
 
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
-    c = accumulator * (acc_ratio * acc_scale)[:, None]
+    c = accumulator.to(C.dtype.element_ty)
 
     offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -426,7 +432,8 @@ def blocked_gemm_fp8(A: Tensor,
                      A_scale: Tensor,
                      B: Tensor,
                      B_scale: torch.Tensor,
-                     out_dtype: torch.dtype = torch.float16):
+                     out_dtype: torch.dtype = torch.float16,
+                     group_bn: int | None = None):
     """Gemm fp8."""
 
     def grid(META):
@@ -442,7 +449,14 @@ def blocked_gemm_fp8(A: Tensor,
 
     group_ak = triton.cdiv(K, A_scale.size(1))
     group_bk = triton.cdiv(K, B_scale.size(0))
-    group_bn = triton.cdiv(N, B_scale.size(1))
+    if group_bn is None:
+        if triton.cdiv(N, group_bk) == B_scale.size(1):
+            group_bn = group_bk
+        else:
+            group_bn = triton.cdiv(N, B_scale.size(1))
+    else:
+        assert group_bn > 0
+        assert B_scale.size(1) >= triton.cdiv(N, group_bn)
 
     C = A.new_empty(M, N, dtype=out_dtype)
 

@@ -87,7 +87,12 @@ class TritonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
                                              dtype=weight.dtype,
                                              trans_scale=True,
                                              scale_fmt=self.scale_fmt)
-        return blocked_gemm_fp8(input_quant, input_scale, weight.t(), scale.t(), out_dtype=x.dtype)
+        return blocked_gemm_fp8(input_quant,
+                                input_scale,
+                                weight.t(),
+                                scale.t(),
+                                out_dtype=x.dtype,
+                                group_bn=self.block_size)
 
 
 class GluonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
