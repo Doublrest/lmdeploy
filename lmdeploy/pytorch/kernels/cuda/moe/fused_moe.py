@@ -949,12 +949,12 @@ def _moe_reduce_kernel(
     BLOCK_N: tl.constexpr,
     output_scale: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     num_n_split = tl.cdiv(N, BLOCK_N)
     mid = pid // num_n_split
     nid = pid % num_n_split
 
-    offs_k = tl.arange(0, BLOCK_K)
+    offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
     offs_n = nid * BLOCK_N + tl.arange(0, BLOCK_N)
     weights_ptrs = weights_ptr + mid * stride_wm + offs_k * stride_wk
     h_ptrs = hidden_states_ptr + mid * stride_hm + offs_k[:, None] * stride_hk + offs_n[None, :] * stride_hn

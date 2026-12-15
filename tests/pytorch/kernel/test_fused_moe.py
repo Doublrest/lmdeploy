@@ -888,3 +888,27 @@ def test_bf16_ep_masked_experts(deep_gemm_bf16, custom_act):
             activated = F.silu(gate.float()).bfloat16() * value
         ref = (activated.float() @ down[idx].float().T).bfloat16()
         torch.testing.assert_close(out[idx, :count], ref, atol=0.5 if not custom_act else 0.08, rtol=0.025)
+
+
+@pytest.mark.parametrize('fp32_acc', [True, False])
+def test_moe_reduce_int64_pointer_offsets(fp32_acc):
+    if not torch.cuda.is_available():
+        pytest.skip('requires CUDA')
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 6 * 1024**3:
+        pytest.skip('requires at least 6 GiB free GPU memory')
+
+    from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import moe_reduce
+
+    M, K, N = 32769, 8, 8192  # (M - 1) * K * N == 2^31
+    hs = torch.ones((M, K, N), dtype=torch.bfloat16, device='cuda')
+    hs[-1] = 3.0
+    weights = torch.full((M, K), 0.125, dtype=torch.float32, device='cuda')
+    weights[-1] = 0.25
+
+    out = moe_reduce(hs, weights, fp32_acc=fp32_acc)
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(out[0], torch.full((N, ), 1.0, dtype=torch.bfloat16, device='cuda'))
+    torch.testing.assert_close(out[-2], torch.full((N, ), 1.0, dtype=torch.bfloat16, device='cuda'))
+    torch.testing.assert_close(out[-1], torch.full((N, ), 6.0, dtype=torch.bfloat16, device='cuda'))
